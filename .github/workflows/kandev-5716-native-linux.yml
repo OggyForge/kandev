@@ -1,0 +1,102 @@
+name: Kandev 5716 native Linux validation
+on:
+  push:
+    branches:
+      - codex/kandev-5716-native-linux-lab
+permissions:
+  contents: read
+concurrency:
+  group: kandev-5716-native-linux-lab
+  cancel-in-progress: false
+
+jobs:
+  pidfd:
+    name: Native pidfd on ${{ matrix.label }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: base
+            revision: 90fbd6a7ed96f73569ee22a64106cdba87abe5e2
+          - label: candidate
+            revision: 45b78ec36af57fd658e7e8637b56a2939cc7471b
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: OggyForge/kandev
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+      - uses: actions/setup-go@5064d95ba18d4a9dda7c4cc67adeb03aea1a2a14
+        with:
+          go-version: '1.26.0'
+          cache: false
+      - name: Verify the native Linux kernel and rerun the pidfd test
+        working-directory: apps/backend
+        shell: bash
+        env:
+          GOMAXPROCS: '2'
+        run: |
+          uname -smr
+          [[ "$(uname -s)" == Linux ]]
+          [[ "$(uname -r | tr '[:upper:]' '[:lower:]')" != *microsoft* ]]
+          go test -trimpath -tags fts5 ./internal/agentctl/sshreconcile -run '^TestReconcileRetainsSurvivingChild$' -count=3 -v
+
+  full:
+    name: make test lint on native Ubuntu
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GOMAXPROCS: '2'
+      GOFLAGS: -p=2
+      GOMEMLIMIT: 6GiB
+      NODE_OPTIONS: --max-old-space-size=8192
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: OggyForge/kandev
+          ref: 45b78ec36af57fd658e7e8637b56a2939cc7471b
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@5064d95ba18d4a9dda7c4cc67adeb03aea1a2a14
+        with:
+          go-version: '1.26.0'
+          cache: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version: '24.19.0'
+          package-manager-cache: false
+      - name: Install pinned tools
+        shell: bash
+        run: |
+          uname -smr
+          [[ "$(uname -s)" == Linux ]]
+          [[ "$(uname -r | tr '[:upper:]' '[:lower:]')" != *microsoft* ]]
+          npm install --global pnpm@9.15.9
+          directory="$RUNNER_TEMP/golangci"
+          mkdir -p "$directory"
+          cd "$directory"
+          base=https://github.com/golangci/golangci-lint/releases/download/v2.9.0
+          archive=golangci-lint-2.9.0-linux-amd64.tar.gz
+          curl --proto '=https' --proto-redir '=https' -fLsS --retry 2 -o "$archive" "$base/$archive"
+          curl --proto '=https' --proto-redir '=https' -fLsS --retry 2 -o checksums "$base/golangci-lint-2.9.0-checksums.txt"
+          awk -v file="$archive" '$2==file {print; n++} END {exit (n!=1)}' checksums | sha256sum --check
+          tar -xzf "$archive" --strip-components=1 golangci-lint-2.9.0-linux-amd64/golangci-lint
+          echo "$directory" >> "$GITHUB_PATH"
+      - name: Install workspace dependencies
+        working-directory: apps
+        run: pnpm install --frozen-lockfile
+      - name: Run make test lint
+        shell: bash
+        run: |
+          set +e
+          log="$RUNNER_TEMP/kandev-make-test-lint.log"
+          MAKEFLAGS=-k make test lint > "$log" 2>&1
+          rc=$?
+          set -e
+          printf 'make test lint exit: %s\n' "$rc"
+          printf 'Passing Go packages: '
+          grep -cE '^ok[[:space:]]+github.com/kandev/' "$log" || true
+          grep -E '^FAIL[[:space:]]|^--- FAIL:|^make(\[[0-9]+\])?: \*\*\*|^error TS[0-9]+:|All (tests|specification|harness)|Linting complete|Test Files|[0-9]+ issues\.' "$log" | head -100 || true
+          exit "$rc"
